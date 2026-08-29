@@ -95,51 +95,45 @@ export const insertTokenIfNotExists = async ({
     });
 
     const tokenURI = tokenURIResult?.result;
-    let tokenUriData;
+    let tokenUriData: unknown;
     let image: string | undefined;
     if (tokenURI?.startsWith("ipfs://")) {
       try {
-        const cid = tokenURI.replace("ipfs://", "");
-        const url = `https://${process.env.PINATA_GATEWAY_URL}/ipfs/${cid}?pinataGatewayToken=${process.env.PINATA_GATEWAY_KEY}`;
-        const response = await fetch(url);
-        tokenUriData = await response.json();
-
+        const metadataUrl = buildPinataMetadataUrl(tokenURI);
+        if (metadataUrl) {
+          tokenUriData = await fetchMetadata(metadataUrl);
+        }
         if (
           tokenUriData &&
           typeof tokenUriData === "object" &&
           "image" in tokenUriData &&
-          typeof tokenUriData.image === "string"
+          typeof tokenUriData.image === "string" &&
+          tokenUriData.image.startsWith("ipfs://")
         ) {
-          if (tokenUriData.image.startsWith("ipfs://")) {
-            image = tokenUriData.image;
-          }
+          image = tokenUriData.image;
         }
       } catch (error) {
         console.error(
           `Failed to fetch IPFS metadata for token ${address}:`,
-          error
+          error,
         );
       }
-    } else if (tokenURI?.includes("ohara")) {
+    } else if (isAllowedOharaTokenUri(tokenURI)) {
       try {
-        const url = tokenURI;
-        const response = await fetch(url);
-        tokenUriData = await response.json();
-
+        tokenUriData = await fetchMetadata(tokenURI);
         if (
           tokenUriData &&
           typeof tokenUriData === "object" &&
           "image" in tokenUriData &&
-          typeof tokenUriData.image === "string"
+          typeof tokenUriData.image === "string" &&
+          tokenUriData.image.startsWith("https://")
         ) {
-          if (tokenUriData.image.startsWith("https://")) {
-            image = tokenUriData.image;
-          }
+          image = tokenUriData.image;
         }
       } catch (error) {
         console.error(
-          `Failed to fetch ohara metadata for token ${address}:`,
-          error
+          `Failed to fetch Ohara metadata for token ${address}:`,
+          error,
         );
       }
     }
@@ -187,3 +181,83 @@ export const updateToken = async ({
     })
     .set(update);
 };
+
+
+const MAX_METADATA_BYTES = 1024 * 1024;
+const ALLOWED_OHARA_HOST = ".ohara.ai";
+
+function buildPinataMetadataUrl(tokenURI: string): string | undefined {
+  const gateway = process.env.PINATA_GATEWAY_URL?.trim();
+  const gatewayKey = process.env.PINATA_GATEWAY_KEY?.trim();
+  const cid = tokenURI.slice("ipfs://".length);
+
+  if (
+    !gateway ||
+    !cid ||
+    cid.length > 256 ||
+    /[?#\\\s]/.test(cid) ||
+    !/^[A-Za-z0-9._~!$&'()*+,;=:@/%-]+$/.test(cid) ||
+    !/^[A-Za-z0-9.-]+(?::\d+)?$/.test(gateway)
+  ) {
+    return undefined;
+  }
+
+  const encodedCid = cid.split("/").map(encodeURIComponent).join("/");
+  const url = new URL(`https://${gateway}/ipfs/${encodedCid}`);
+  if (gatewayKey) {
+    url.searchParams.set("pinataGatewayToken", gatewayKey);
+  }
+  return url.toString();
+}
+
+function isAllowedOharaTokenUri(tokenURI: string | undefined): tokenURI is string {
+  if (!tokenURI) return false;
+
+  try {
+    const url = new URL(tokenURI);
+    const hostname = url.hostname.toLowerCase();
+    return (
+      url.protocol === "https:" &&
+      !url.username &&
+      !url.password &&
+      (hostname === ALLOWED_OHARA_HOST.slice(1) ||
+        hostname.endsWith(ALLOWED_OHARA_HOST))
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchMetadata(url: string): Promise<unknown> {
+  const response = await fetch(url, { redirect: "manual" });
+  if (!response.ok || response.status >= 300 || !response.body) {
+    return undefined;
+  }
+
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > MAX_METADATA_BYTES) {
+    return undefined;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_METADATA_BYTES) {
+        await reader.cancel();
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)))));
+}
